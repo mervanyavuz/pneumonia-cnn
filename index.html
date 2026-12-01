@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pneumonia Classification – Customized CNN</title>
+<style>
+  :root { --ink:#1f2328; --muted:#5b636e; --line:#d9dde3; --bg:#f6f7f9; --accent:#e8590c; --ok:#2f7d4f; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width: 1040px; margin: 0 auto; padding: 32px 20px 48px; }
+  h1 { font-size: 28px; margin: 0 0 8px; }
+  .lead { color: var(--muted); margin: 0 0 24px; line-height: 1.5; }
+  .grid { display:grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+  .card { background:#fff; border:1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .label { font-size: 13px; color: var(--muted); margin-bottom: 10px; }
+  #drop { border: 2px dashed var(--line); border-radius: 10px; height: 340px; display:flex; align-items:center;
+          justify-content:center; text-align:center; color:var(--muted); cursor:pointer; overflow:hidden; background:#fafbfc; }
+  #drop.over { border-color: var(--accent); background:#fff6f0; }
+  #drop img { max-width:100%; max-height:100%; display:none; }
+  .btns { display:flex; gap: 12px; margin-top: 14px; }
+  button { flex:1; font-size: 16px; font-weight: 600; padding: 12px; border-radius: 10px; border: 0; cursor:pointer; }
+  #classify { background: var(--accent); color:#fff; }
+  #classify:disabled { opacity: .45; cursor: not-allowed; }
+  #clear { background: #e9ecef; color: var(--ink); }
+  #pred { font-size: 22px; font-weight: 700; min-height: 32px; margin: 4px 0 18px; }
+  .row { margin-bottom: 14px; }
+  .row .top { display:flex; justify-content:space-between; font-variant-numeric: tabular-nums; margin-bottom: 6px; }
+  .bar { height: 10px; background:#eef0f3; border-radius: 6px; overflow:hidden; }
+  .bar > div { height:100%; width:0; background: var(--accent); transition: width .4s; }
+  #status { font-size: 13px; color: var(--muted); margin-top: 6px; }
+  .disclaimer { margin-top: 24px; padding: 14px 16px; border-radius: 10px; background:#fff4e5; border:1px solid #f2d3a6; line-height:1.5; font-size: 14px; }
+  footer { margin-top: 18px; font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Pneumonia Classification from Chest X-rays</h1>
+  <p class="lead">A customized CNN, trained from scratch on a limited chest X-ray dataset, classifies an uploaded
+    image as <b>Normal</b> or <b>Pneumonia</b> and shows class-wise probability scores.
+    The trained model runs directly in your browser.</p>
+
+  <div class="grid">
+    <section class="card">
+      <div class="label">Upload chest X-ray (JPG, JPEG, PNG)</div>
+      <div id="drop" tabindex="0">
+        <span id="hint">Drop an image here<br>or click to upload</span>
+        <img id="preview" alt="Uploaded chest X-ray preview">
+      </div>
+      <input id="file" type="file" accept=".jpg,.jpeg,.png,image/jpeg,image/png" hidden>
+      <div class="btns">
+        <button id="classify" disabled>Classify Image</button>
+        <button id="clear">Clear / Reset</button>
+      </div>
+      <div id="status">Loading model…</div>
+    </section>
+
+    <section class="card">
+      <div class="label">Prediction</div>
+      <div id="pred">—</div>
+      <div class="label">Class-wise probability scores</div>
+      <div class="row"><div class="top"><span>Normal</span><span id="pN">–</span></div><div class="bar"><div id="bN"></div></div></div>
+      <div class="row"><div class="top"><span>Pneumonia</span><span id="pP">–</span></div><div class="bar"><div id="bP"></div></div></div>
+    </section>
+  </div>
+
+  <div class="disclaimer"><b>Disclaimer:</b> This application is for academic and research use only. It is
+    <b>not</b> a medical diagnostic tool, is not clinically validated and must not be used to diagnose, treat or
+    guide medical decisions. Upload only non-identifiable images.</div>
+  <footer>Customized CNN (3 conv blocks, 128×128 grayscale input) · TensorFlow/Keras model exported for in-browser inference.</footer>
+</main>
+
+<script>
+// ---- Preprocessing identical to PIL: RGB -> L, then resize((128,128), BILINEAR) ----
+function rgbaToL(rgba, n) {
+  const L = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const r = rgba[4 * i], g = rgba[4 * i + 1], b = rgba[4 * i + 2];
+    L[i] = (r * 19595 + g * 38470 + b * 7471 + 0x8000) >> 16;
+  }
+  return L;
+}
+
+function pilCoeffs(inSize, outSize) {
+  const PB = 22, scale = inSize / outSize, fscale = Math.max(scale, 1), support = fscale;
+  const out = [];
+  for (let xx = 0; xx < outSize; xx++) {
+    const center = (xx + 0.5) * scale, ss = 1 / fscale;
+    const xmin = Math.max(Math.trunc(center - support + 0.5), 0);
+    const xmax = Math.min(Math.trunc(center + support + 0.5), inSize) - xmin;
+    const k = []; let tot = 0;
+    for (let x = 0; x < xmax; x++) {
+      const t = Math.abs((x + xmin - center + 0.5) * ss);
+      const w = t < 1 ? 1 - t : 0; k.push(w); tot += w;
+    }
+    const ki = k.map(w => { const v = tot ? w / tot : 0; return v < 0 ? Math.trunc(-0.5 + v * (1 << PB)) : Math.trunc(0.5 + v * (1 << PB)); });
+    out.push({ xmin, ki });
+  }
+  return out;
+}
+
+function resampleL(src, w, h, ow, oh) {
+  const PB = 22, half = 1 << (PB - 1), clip = v => (v < 0 ? 0 : v > 255 ? 255 : v);
+  let cur = src, cw = w;
+  if (ow !== w) {                       // horizontal pass
+    const c = pilCoeffs(w, ow), tmp = new Uint8Array(ow * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < ow; x++) {
+      const { xmin, ki } = c[x]; let s = half;
+      for (let i = 0; i < ki.length; i++) s += cur[y * w + xmin + i] * ki[i];
+      tmp[y * ow + x] = clip(Math.floor(s / (1 << PB)));
+    }
+    cur = tmp; cw = ow;
+  }
+  if (oh !== h) {                       // vertical pass
+    const c = pilCoeffs(h, oh), tmp = new Uint8Array(cw * oh);
+    for (let y = 0; y < oh; y++) { const { xmin, ki } = c[y];
+      for (let x = 0; x < cw; x++) { let s = half;
+        for (let i = 0; i < ki.length; i++) s += cur[(xmin + i) * cw + x] * ki[i];
+        tmp[y * cw + x] = clip(Math.floor(s / (1 << PB))); } }
+    cur = tmp;
+  }
+  return cur;
+}
+
+// ---- CNN forward pass (HWC layout, BatchNorm folded into conv weights) ----
+function conv3x3ReluPool(inp, H, W, C, Wt, b, F) {
+  const conv = new Float32Array(H * W * F);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const o = (y * W + x) * F;
+    for (let f = 0; f < F; f++) conv[o + f] = b[f];
+    for (let ky = 0; ky < 3; ky++) { const iy = y + ky - 1; if (iy < 0 || iy >= H) continue;
+      for (let kx = 0; kx < 3; kx++) { const ix = x + kx - 1; if (ix < 0 || ix >= W) continue;
+        const ib = (iy * W + ix) * C, wb = (ky * 3 + kx) * C * F;
+        for (let c = 0; c < C; c++) { const v = inp[ib + c]; if (v === 0) continue;
+          const wo = wb + c * F;
+          for (let f = 0; f < F; f++) conv[o + f] += v * Wt[wo + f]; } } }
+  }
+  const H2 = H >> 1, W2 = W >> 1, out = new Float32Array(H2 * W2 * F);
+  for (let y = 0; y < H2; y++) for (let x = 0; x < W2; x++) for (let f = 0; f < F; f++) {
+    const a = conv[((2 * y) * W + 2 * x) * F + f], b2 = conv[((2 * y) * W + 2 * x + 1) * F + f],
+          c2 = conv[((2 * y + 1) * W + 2 * x) * F + f], d = conv[((2 * y + 1) * W + 2 * x + 1) * F + f];
+    out[(y * W2 + x) * F + f] = Math.max(0, a, b2, c2, d);   // ReLU then max-pool (equivalent)
+  }
+  return out;
+}
+
+function forward(px, P) {      // px: Uint8Array 128*128 ; returns P(Pneumonia)
+  let x = new Float32Array(px.length);
+  for (let i = 0; i < px.length; i++) x[i] = px[i] / 255;
+  let H = 128, C = 1;
+  for (const [Wt, b, F] of [[P.c1w, P.c1b, 32], [P.c2w, P.c2b, 64], [P.c3w, P.c3b, 128]]) {
+    x = conv3x3ReluPool(x, H, H, C, Wt, b, F); H >>= 1; C = F;
+  }
+  const D = 128, h = new Float32Array(D);
+  for (let j = 0; j < D; j++) h[j] = P.db[j];
+  for (let i = 0; i < x.length; i++) { const v = x[i]; if (v === 0) continue; const o = i * D;
+    for (let j = 0; j < D; j++) h[j] += v * P.dw[o + j]; }
+  let z = P.ob[0];
+  for (let j = 0; j < D; j++) z += Math.max(0, h[j]) * P.ow[j];
+  return 1 / (1 + Math.exp(-z));
+}
+
+function unpack(buf, manifest) {
+  const P = {};
+  for (const [name, off, len] of manifest) P[name] = new Float32Array(buf, off * 4, len);
+  return P;
+}
+if (typeof module !== "undefined") module.exports = { rgbaToL, resampleL, forward, unpack };
+
+
+const SIZES = [["c1w",288],["c1b",32],["c2w",18432],["c2b",64],["c3w",73728],["c3b",128],
+               ["dw",4194304],["db",128],["ow",128],["ob",1]];
+let P = null, pixels = null;
+const $ = id => document.getElementById(id);
+const status = t => $("status").textContent = t;
+
+(async () => {
+  try {
+    const r = await fetch("weights.bin");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const buf = await r.arrayBuffer();
+    const total = SIZES.reduce((s, [, l]) => s + l, 0);
+    if (buf.byteLength !== total * 4) throw new Error("weights.bin has unexpected size " + buf.byteLength);
+    let off = 0; P = unpack(buf, SIZES.map(([n, l]) => { const m = [n, off, l]; off += l; return m; }));
+    status("Model ready. Upload an image.");
+    if (pixels) $("classify").disabled = false;
+  } catch (e) { status("Could not load the model (" + e.message + ")."); }
+})();
+
+async function loadFile(f) {
+  if (!f) return;
+  if (!/\.(jpe?g|png)$/i.test(f.name) && !/^image\/(jpeg|png)$/.test(f.type)) { status("Please choose a JPG, JPEG or PNG file."); return; }
+  resetOutputs();
+  const bmp = await createImageBitmap(f, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
+  const cv = document.createElement("canvas"); cv.width = bmp.width; cv.height = bmp.height;
+  const ctx = cv.getContext("2d", { willReadFrequently: true }); ctx.drawImage(bmp, 0, 0);
+  const rgba = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
+  pixels = resampleL(rgbaToL(rgba, bmp.width * bmp.height), bmp.width, bmp.height, 128, 128);
+  const img = $("preview"); img.src = URL.createObjectURL(f); img.style.display = "block"; $("hint").style.display = "none";
+  $("classify").disabled = !P;
+  status(P ? "Image loaded. Press “Classify Image”." : "Image loaded. Waiting for the model…");
+}
+
+function resetOutputs() {
+  $("pred").textContent = "—"; $("pN").textContent = $("pP").textContent = "–";
+  $("bN").style.width = $("bP").style.width = "0";
+}
+
+$("drop").onclick = () => $("file").click();
+$("drop").onkeydown = e => { if (e.key === "Enter" || e.key === " ") $("file").click(); };
+$("file").onchange = e => loadFile(e.target.files[0]);
+["dragenter", "dragover"].forEach(t => $("drop").addEventListener(t, e => { e.preventDefault(); $("drop").classList.add("over"); }));
+["dragleave", "drop"].forEach(t => $("drop").addEventListener(t, e => { e.preventDefault(); $("drop").classList.remove("over"); }));
+$("drop").addEventListener("drop", e => loadFile(e.dataTransfer.files[0]));
+
+$("classify").onclick = () => {
+  if (!P || !pixels) return;
+  $("classify").disabled = true; status("Classifying…");
+  setTimeout(() => {
+    const t = performance.now(), p = forward(pixels, P), ms = performance.now() - t;
+    const pct = v => (100 * v).toFixed(1) + "%";
+    $("pred").textContent = "Predicted category: " + (p >= 0.5 ? "Pneumonia" : "Normal");
+    $("pN").textContent = pct(1 - p); $("pP").textContent = pct(p);
+    $("bN").style.width = pct(1 - p); $("bP").style.width = pct(p);
+    status("Done in " + ms.toFixed(0) + " ms (in-browser inference).");
+    $("classify").disabled = false;
+  }, 30);
+};
+
+$("clear").onclick = () => {
+  pixels = null; $("file").value = ""; resetOutputs();
+  const img = $("preview"); img.removeAttribute("src"); img.style.display = "none"; $("hint").style.display = "";
+  $("classify").disabled = true; status(P ? "Model ready. Upload an image." : "Loading model…");
+};
+</script>
+</body>
+</html>
